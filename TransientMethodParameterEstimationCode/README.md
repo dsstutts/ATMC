@@ -4,12 +4,15 @@ Modernized 1-D transient convection parameter estimator for rod cooling/heating 
 
 This script is a cleaned-up and parallelized version of the original `oneDkhEstimator.py` workflow. It preserves the same three-stage estimation idea:
 
-1. fit the boundary heat-flux/temperature-gradient surrogate from the first three thermocouples,
+1. fit the boundary heat-flux/temperature-gradient surrogate from the first three (non-excluded) thermocouples,
 2. fit a steady-state fin model to obtain an initial estimate of `k`,
 3. fit the transient Fourier-series model to estimate
    - convection coefficient `h`,
    - thermal conductivity `k`,
-   - steady input power `Pss`.
+   - steady input power `Pss`,
+   - and, by default (v2.6.0), the heater-input time constants `alpha` and `tau`.
+
+Current version: **2.6.0**. See [What changed since 2.3.1](#whats-new-since-231) below.
 
 The script writes one PDF plot per data file plus a results table in CSV format and, when `openpyxl` is installed, XLSX format.
 
@@ -346,6 +349,89 @@ python oneDkhEstimator.py --show
 
 When `--show` is used, the script automatically forces serial execution because interactive plotting and multiprocessing do not mix reliably.
 
+### Result columns added since 2.3.1
+
+| Column(s) | Meaning |
+|---|---|
+| `h_95`, `k_95`, `Pss_95` | 95% half-widths from a Newey-West (HAC) sandwich covariance that accounts for the strongly autocorrelated residuals (v2.4.0). |
+| `h_95_iid`, `k_95_iid`, `Pss_95_iid` | The older i.i.d. half-widths, kept for comparison; typically about 10x too narrow. |
+| `transient_hac_lag` | Newey-West lag in samples (automatic unless `--hac-lag` is given). |
+| `transient_rmse` | sqrt(mean((model - data)^2)) over the fitted thermocouples, deg C (v2.5.0). |
+| `rmse_TC1` ... `rmse_TC6` | RMSE at each thermocouple. For an excluded TC this is the model's prediction error there, not a fit residual. |
+| `excluded_TCs`, `fitted_TCs` | Thermocouples left out of / used in the fits (v2.6.0). |
+| `baseline_samples`, `baseline_TC1` ... `baseline_TC6` | Number of pre-heat samples averaged and the offset subtracted from each TC (v2.6.0). |
+| `fit_input`, `transient_alpha`, `transient_tau` | Whether alpha/tau were refit, and the values used in the final transient model (v2.6.0). |
+
+---
+
+## What's new since 2.3.1
+
+### Uneven thermocouple spacing in the boundary gradient (v2.4.0)
+
+The boundary gradient now uses the general three-point one-sided formula, valid for unevenly spaced thermocouples (see section 11).
+
+### Singularity-free transient model and realistic confidence intervals (v2.4.0)
+
+The removable singularities at `alpha == nu` and `alpha == beta^2 + nu` are evaluated with a series form, so they no longer produce NaN. The transient `h`, `k`, `Pss` 95% intervals use a Newey-West (HAC) covariance; override the lag with `--hac-lag N`.
+
+### Pre-heat baseline subtraction (v2.6.0)
+
+The model assumes every thermocouple starts at zero temperature rise. In practice the channels can read up to about 1 K off before the heater turns on, which biases `k`. By default the mean of each TC over the first 3 samples (0-0.4 s at 5 Hz) is subtracted before any fitting:
+
+```bash
+python oneDkhEstimator.py --baseline-samples 3   # default
+python oneDkhEstimator.py --baseline-samples 10  # longer pre-heat record
+python oneDkhEstimator.py --baseline-samples 0   # off
+```
+
+Use a value that covers only samples recorded before the heater turns on. Recording at least 10 s of pre-heat data is recommended.
+
+### Refitting the heater-input time constants (v2.6.0)
+
+The boundary heat input is modeled as `1 - exp(-alpha (t + tau))`. Previously `alpha` and `tau` were fixed from the finite-difference boundary-gradient fit, and `k` is very sensitive to them. They are now refit together with `h`, `k`, and `Pss` in the transient fit, with the boundary-gradient values used as the starting guess:
+
+```bash
+python oneDkhEstimator.py --fit-input      # default
+python oneDkhEstimator.py --no-fit-input   # old behaviour: alpha, tau fixed
+```
+
+The reported `h_95`, `k_95`, `Pss_95` then include the extra uncertainty from `alpha` and `tau`.
+
+### Excluding thermocouples (v2.6.0)
+
+Any thermocouple can be left out of all three fits:
+
+```bash
+python oneDkhEstimator.py --ex-TC2
+python oneDkhEstimator.py --exclude-tc 2 6
+```
+
+When a TC is excluded, the boundary gradient uses the first three remaining thermocouples, and the steady-state and transient fits use only the remaining ones. At least three thermocouples must remain. Excluded TCs are still plotted, in grey with a dashed model curve, and their `rmse_TC#` shows how far the model misses them.
+
+### 305B experiment (aluminum, 65/75/85 power levels)
+
+The 305B aluminum results quoted in the commit history were computed with the 305B settings that appear as `# 305B experiment:` comments next to the defaults in `MATERIALS` and `default_ymax_for_file()`. Most importantly, they use the commented-out aluminum thermocouple locations
+
+```python
+x_tc=(0.000, 0.01975, 0.0304, 0.04058, 0.05052, 0.06018)
+```
+
+in place of the default uniform 10 mm spacing, together with the data files in `data2/` (`65al1`-`65al3`, `75al1`-`75al3`, `85al1`-`85al3`). To reproduce them, swap in the commented 305B values and run, for example:
+
+```bash
+python oneDkhEstimator.py --material al --data-dir data2 --ex-TC2
+```
+
+With those settings and `--ex-TC2`, the nine runs give k = 178 +/- 2.9 W/(m K) (mean +/- SD across runs) with transient RMSE 0.47-0.66 C. TC2 is excluded because it reads about 10% high in every run although its measured position is correct.
+
+### Reproducing older results
+
+```bash
+python oneDkhEstimator.py --baseline-samples 0 --no-fit-input
+```
+
+reproduces v2.5.0 exactly (v2.5.0 matches 2.4.0 except for the added RMSE columns).
+
 ---
 
 ## 10. How to modify the code for a different material
@@ -481,24 +567,19 @@ Important constraints:
 
 1. The current estimator assumes exactly six thermocouple channels.
 2. The current CSV parser reads columns `TC1` through `TC6`.
-3. The finite-difference boundary model uses `TC1`, `TC2`, and `TC3`.
-4. The second-order boundary-gradient estimate assumes the first three thermocouple locations are uniformly spaced starting at the boundary location.
+3. The finite-difference boundary model uses `TC1`, `TC2`, and `TC3`, or the first three thermocouples that are not excluded with `--ex-TC#`.
 
-The boundary-gradient estimate is:
+Since v2.4.0 the boundary gradient uses the general one-sided three-point formula, valid for uneven spacing. With `a = x1 - x0` and `b = x2 - x0`:
 
 ```python
-boundary_gradient = (3.0 * tc[0] - 4.0 * tc[1] + tc[2]) / (2.0 * x_tc[1])
+boundary_gradient = ((a + b) / (a * b) * tc[i0]
+                     - b / (a * (b - a)) * tc[i1]
+                     + a / (b * (b - a)) * tc[i2])
 ```
 
-That formula is appropriate when:
+This reduces to `(3 T0 - 4 T1 + T2) / (2 dx)` for uniform spacing. Note that wide spacing (about 20 mm or more) gives a coarse gradient early in the transient; with `--fit-input` (the default) it only provides the starting values for `alpha` and `tau`.
 
-```text
-x_TC1 = 0
-x_TC2 = dx
-x_TC3 = 2 dx
-```
-
-If the first three thermocouples are not uniformly spaced, this boundary-gradient approximation should be generalized before trusting the fitted boundary model.
+Because `k` is set by how fast heat diffuses between thermocouples, the fitted `k` is sensitive to the thermocouple positions (roughly 5-10 W/(m K) per mm for aluminum). Measure the positions to about +/-0.2 mm.
 
 ---
 

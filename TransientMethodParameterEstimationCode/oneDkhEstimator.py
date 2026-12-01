@@ -26,6 +26,30 @@ Major fixes/changes in this version
    capped by the number of files so 9 files do not spawn 16 workers.
 12. Reads data robustly after arbitrary metadata/header preamble lines.
 13. Requires at least 8 numeric columns but safely ignores extra acquisition columns.
+14. (v2.4.0) Rewrites the transient model so the removable singularities at
+   alpha == nu and alpha == beta^2 + nu stay finite instead of returning NaN.
+15. (v2.4.0) Transient h/k/Pss 95% intervals use a Newey-West (HAC) sandwich
+   covariance, because the residuals are strongly autocorrelated in time and
+   across thermocouples. The old i.i.d. intervals are kept as *_95_iid.
+   Set the lag with --hac-lag (default: automatic from the residual ACF).
+16. (v2.5.0) Adds the root-mean-square error of the transient fit to the
+   results files: transient_rmse = sqrt(mean((model - data)^2)) over all six
+   thermocouples (deg C), and rmse_TC1 ... rmse_TC6 for each thermocouple.
+   (transient_rms is the older sqrt(RSS/dof) value, nearly identical.)
+17. (v2.6.0) Subtracts each thermocouple's pre-heat mean (first
+   --baseline-samples samples, default 3, i.e. 0-0.4 s at 5 Hz) before any
+   fitting, because the TCs read up to ~1 K below zero before heating starts.
+   Use --baseline-samples 0 to turn this off.
+18. (v2.6.0) The heater-input time constants alpha and tau are refit together
+   with h, k and Pss in the transient fit (--fit-input, the default). The
+   boundary-gradient values are used only as the starting guess. Use
+   --no-fit-input for the old behaviour (alpha, tau fixed from the gradient).
+19. (v2.6.0) Any thermocouple can be excluded from all fits with --ex-TC#
+   (e.g. --ex-TC2) or --exclude-tc 2 [5 ...]. The boundary gradient then uses
+   the first three remaining TCs, and the steady-state and transient fits use
+   only the remaining TCs. rmse_TC# is still reported for every TC (excluded
+   ones are prediction errors, not fitted), and transient_rmse is over the
+   fitted TCs only.
 
 Examples
 --------
@@ -40,6 +64,14 @@ Run all available temperature files for Al, Cu, and SS:
 Run the built-in legacy expected file list instead of directory discovery:
 
     python oneDkhEstimator.py --material al --test temp --expected-list
+
+Leave TC2 out of every fit (boundary gradient, steady state and transient):
+
+    python oneDkhEstimator.py --ex-TC2
+
+Reproduce the v2.5.0 behaviour (no baseline subtraction, alpha/tau fixed):
+
+    python oneDkhEstimator.py --baseline-samples 0 --no-fit-input
 
 Run just one file with fewer Fourier terms for a fast smoke test:
 
@@ -80,7 +112,7 @@ from scipy.optimize import least_squares
 
 
 PROGRAM_NAME = "oneDkhEstimator"
-VERSION = "2.3.1"
+VERSION = "2.6.0"
 
 
 @dataclass(frozen=True)
@@ -113,28 +145,29 @@ MATERIALS: dict[str, MaterialCase] = {
         length=0.150,
         c_p=384.93,
         plot_time=300.0,
-        temp_files=("50cu1", "75cu1", "100cu1"),
-        temp_v_guess=(5.0, 5.0, 5.0),
-        temp_ymax=(60.0, 90.0, 120.0),
-        temp_tinf=20.5,
+        temp_files=("65cu1", "75cu1", "85cu1"),
+        temp_v_guess=(6.0, 6.0, 6.0),
+        temp_ymax=(90.0, 100.0, 110.0),
+        temp_tinf=22.0,
         wind_files=("cu1", "cu2", "cu3", "cu4", "cu5", "cu6", "cu7", "cu8", "cu9", "cu10"),
         wind_v_guess=(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0),
         wind_ymax=(90.0,) * 10,
-        wind_tinf=20.6,
+        wind_tinf=22.0,
     ),
     "al": MaterialCase(
         key="al",
         label="Aluminum",
-        x_tc=(0.000, 0.010, 0.020, 0.030, 0.040, 0.050),
+        #x_tc=(0.000, 0.010, 0.020, 0.030, 0.040, 0.050),
+        x_tc=(0.000, 0.01975, 0.0304, 0.04058, 0.05052, 0.06018),
         rho=2767.99,
         diameter=0.003175,
         length=0.150,
         c_p=896.0,
         plot_time=300.0,
-        temp_files=("50al1", "50al2", "50al3", "75al1", "75al2", "75al3", "100al1", "100al2", "100al3"),
-        temp_v_guess=(5.0,) * 9,
-        temp_ymax=(60.0, 60.0, 60.0, 90.0, 90.0, 90.0, 120.0, 120.0, 120.0),
-        temp_tinf=20.5,
+        temp_files=("65al1", "65al2", "65al3", "75al1", "75al2", "75al3", "85al1", "85al2", "85al3"),
+        temp_v_guess=(6.0,) * 9,
+        temp_ymax=(90.0, 90.0, 90.0, 100.0, 100.0, 100.0, 110.0, 110.0, 110.0),
+        temp_tinf=22.0,
         wind_files=("al1", "al2", "al3", "al4", "al5", "al6", "al7", "al8", "al9", "al10"),
         wind_v_guess=(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0),
         wind_ymax=(90.0,) * 10,
@@ -149,10 +182,10 @@ MATERIALS: dict[str, MaterialCase] = {
         length=0.150,
         c_p=502.0,
         plot_time=800.0,
-        temp_files=("50ss1", "50ss2", "50ss3", "75ss1", "75ss2", "75ss3", "100ss1", "100ss2", "100ss3"),
-        temp_v_guess=(5.0,) * 9,
-        temp_ymax=(60.0, 60.0, 60.0, 90.0, 90.0, 90.0, 120.0, 120.0, 120.0),
-        temp_tinf=20.5,
+        temp_files=("65ss1", "65ss2", "65ss3", "75ss1", "75ss2", "75ss3", "85ss1", "85ss2", "85ss3"),
+        temp_v_guess=(6.0,) * 9,
+        temp_ymax=(90.0, 90.0, 90.0, 100.0, 100.0, 100.0, 110.0, 110.0, 110.0),
+        temp_tinf=22.0,
         wind_files=("ss1", "ss2", "ss3", "ss4", "ss5", "ss6", "ss7", "ss8", "ss9", "ss10"),
         wind_v_guess=(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0),
         wind_ymax=(90.0,) * 10,
@@ -175,6 +208,16 @@ RESULT_COLUMNS = [
     "success_boundary",
     "success_steady",
     "success_transient",
+    "excluded_TCs",
+    "fitted_TCs",
+    "baseline_samples",
+    "baseline_TC1",
+    "baseline_TC2",
+    "baseline_TC3",
+    "baseline_TC4",
+    "baseline_TC5",
+    "baseline_TC6",
+    "fit_input",
     "boundary_temp_grad",
     "boundary_alpha",
     "boundary_tau",
@@ -193,10 +236,23 @@ RESULT_COLUMNS = [
     "h",
     "k",
     "Pss",
+    "transient_alpha",
+    "transient_tau",
     "transient_rms",
+    "transient_rmse",
+    "rmse_TC1",
+    "rmse_TC2",
+    "rmse_TC3",
+    "rmse_TC4",
+    "rmse_TC5",
+    "rmse_TC6",
     "h_95",
     "k_95",
     "Pss_95",
+    "h_95_iid",
+    "k_95_iid",
+    "Pss_95_iid",
+    "transient_hac_lag",
     "duty_cycle_initial",
     "duty_cycle_final",
     "duty_cycle_mean",
@@ -349,6 +405,76 @@ def rms_and_covariance(residuals: np.ndarray, jacobian: np.ndarray, n_params: in
     return sigma, half_widths
 
 
+def auto_hac_lag(residuals: np.ndarray, n_series: int) -> int:
+    """Pick a Newey-West lag from where the residual autocorrelation dies out.
+
+    The residuals are split into ``n_series`` equal-length time series (one per
+    thermocouple, in the stacked TC-block order). The pooled autocorrelation is
+    computed over all series and the lag is the first one at which it falls
+    below 1/e, capped at a quarter of the series length.
+    """
+    r = np.asarray(residuals, dtype=float).reshape(n_series, -1)
+    n_time = r.shape[1]
+    max_lag = max(1, n_time // 4)
+    x = r - r.mean(axis=1, keepdims=True)
+    denom = float(np.sum(x * x))
+    if n_time < 3 or denom <= 0.0:
+        return 1
+    for lag in range(1, max_lag + 1):
+        if np.sum(x[:, :-lag] * x[:, lag:]) / denom < 1.0 / math.e:
+            return lag
+    return max_lag
+
+
+def hac_half_widths(
+    residuals: np.ndarray,
+    jacobian: np.ndarray,
+    n_series: int = 1,
+    lag: int | None = None,
+) -> tuple[np.ndarray, int]:
+    """Return 95% half-widths from a Newey-West (HAC) sandwich covariance.
+
+    The fitted residuals are strongly autocorrelated in time (they are mostly
+    model misfit, not white noise), so the i.i.d. formula in
+    rms_and_covariance treats ~9000 correlated samples as independent and gives
+    intervals that are far too narrow. Here the per-sample scores J_i * r_i are
+    summed across the ``n_series`` thermocouples at each time step, so
+    correlation between thermocouples is included, and then combined over time
+    with Bartlett weights up to ``lag``:
+
+        cov = (J'J)^-1  S  (J'J)^-1,
+        S   = G0 + sum_{l=1..L} (1 - l/(L+1)) (G_l + G_l')
+
+    ``lag=None`` picks the lag automatically with auto_hac_lag.
+    """
+    residuals = np.asarray(residuals, dtype=float)
+    jacobian = np.asarray(jacobian, dtype=float)
+    n_params = jacobian.shape[1]
+
+    if lag is None or lag < 0:
+        lag = auto_hac_lag(residuals, n_series)
+    scores = (jacobian * residuals[:, None]).reshape(n_series, -1, n_params).sum(axis=0)
+    n_time = scores.shape[0]
+    lag = int(min(max(lag, 0), n_time - 1))
+
+    s = scores.T @ scores
+    for l in range(1, lag + 1):
+        w = 1.0 - l / (lag + 1.0)
+        g = scores[l:].T @ scores[:-l]
+        s += w * (g + g.T)
+
+    jtj = jacobian.T @ jacobian
+    try:
+        bread = np.linalg.inv(jtj)
+    except np.linalg.LinAlgError:
+        bread = np.linalg.pinv(jtj)
+    cov = bread @ s @ bread
+
+    diag = np.diag(cov)
+    half_widths = 1.96 * np.sqrt(np.where(diag >= 0.0, diag, np.nan))
+    return half_widths, lag
+
+
 def fit_least_squares(fun, x0: Sequence[float], method: str, bounds=None, max_nfev: int | None = None):
     kwargs = dict(method=method, max_nfev=max_nfev, x_scale="jac")
     if method != "lm" and bounds is not None:
@@ -356,9 +482,25 @@ def fit_least_squares(fun, x0: Sequence[float], method: str, bounds=None, max_nf
     return least_squares(fun, x0, **kwargs)
 
 
-def fit_boundary_model(t: np.ndarray, tc: np.ndarray, x_tc: Sequence[float], method: str, max_nfev: int | None):
-    x1 = float(x_tc[1])
-    boundary_gradient = (3.0 * tc[0] - 4.0 * tc[1] + tc[2]) / (2.0 * x1)
+def fit_boundary_model(
+    t: np.ndarray,
+    tc: np.ndarray,
+    x_tc: Sequence[float],
+    method: str,
+    max_nfev: int | None,
+    tc_index: Sequence[int] = (0, 1, 2),
+):
+    # One-sided three-point estimate of -dT/dx at x = x_tc[i0], valid for uneven
+    # spacing (x0, x0 + a, x0 + b). Reduces to (3T0 - 4T1 + T2)/(2a) when b = 2a.
+    # tc_index picks the three thermocouples used (default TC1, TC2, TC3).
+    i0, i1, i2 = (int(i) for i in tc_index)
+    a = float(x_tc[i1]) - float(x_tc[i0])
+    b = float(x_tc[i2]) - float(x_tc[i0])
+    boundary_gradient = (
+        (a + b) / (a * b) * tc[i0]
+        - b / (a * (b - a)) * tc[i1]
+        + a / (b * (b - a)) * tc[i2]
+    )
 
     def residual(v_scaled: np.ndarray) -> np.ndarray:
         temp_grad = v_scaled[0]
@@ -401,6 +543,30 @@ def fit_steady_state_model(tc: np.ndarray, x_tc_repeated: np.ndarray, material: 
     out = fit_least_squares(residual, x0, method=method, bounds=bounds, max_nfev=max_nfev)
     rms, hw = rms_and_covariance(out.fun, out.jac, 2)
     return out, out.x.copy(), rms, hw
+
+
+def _relaxation_response(alpha: float, tau: float, b, t) -> np.ndarray:
+    """Return e^(-alpha tau) (e^(-alpha t) - e^(-b t))/(alpha - b) - expm1(-b t)/b.
+
+    This is the single-mode response to the boundary heat input
+    1 - e^(-alpha (t + tau)) for a mode that decays at rate b > 0. The
+    alpha == b case is a removable 0/0: the divided difference
+    (e^(-alpha t) - e^(-b t))/(alpha - b) -> -t e^(-b t). Whenever
+    |(alpha - b) t| < 1e-3 it is evaluated as
+    -t e^(-b t) (1 + x/2 + x^2/6 + x^3/24), x = -(alpha - b) t,
+    which is accurate to ~1e-14 and never divides by a near-zero number.
+    """
+    b = np.asarray(b, dtype=float)
+    t = np.asarray(t, dtype=float)
+    d = alpha - b
+    x = -d * t
+    small = np.abs(x) < 1.0e-3
+    safe_d = np.where(small, 1.0, d)
+    exp_bt = np.exp(-b * t)
+    series = -t * exp_bt * (1.0 + x / 2.0 + x * x / 6.0 + x * x * x / 24.0)
+    direct = (np.exp(-alpha * t) - exp_bt) / safe_d
+    divided_diff = np.where(small, series, direct)
+    return np.exp(-alpha * tau) * divided_diff - np.expm1(-b * t) / b
 
 
 class TransientModel:
@@ -447,26 +613,18 @@ class TransientModel:
 
         t = self.t[None, :]
 
-        # The following algebra intentionally mirrors the original expression.
-        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
-            numer = (
-                (-beta2 - nu) * np.exp((-beta2 - nu) * t - alpha * tau)
-                + (beta2 - alpha + nu) * np.exp(-t * (beta2 + nu))
-                + (beta2 + nu) * np.exp(-alpha * (t + tau))
-                - beta2
-                + alpha
-                - nu
-            )
-            denom = k * mat.length * a * (-beta2 + alpha - nu) * (beta2 + nu)
-            modal_coeff = 2.0 * kappa * pss * numer / denom
-            modal_sum = np.sum(modal_coeff * self.cos_basis, axis=0)
-
-            base = -(
-                np.exp(-alpha * tau - nu * self.t) * nu
-                - np.exp(-alpha * (self.t + tau)) * nu
-                + (alpha - nu) * (np.exp(-nu * self.t) - 1.0)
-            ) * pss * kappa / (k * mat.length * a * nu * (alpha - nu))
-
+        # Same model as the original expression, rewritten so the removable
+        # singularities at alpha == nu (base term) and alpha == beta^2 + nu
+        # (modal terms) stay finite. Each mode with decay rate B = beta^2 + nu
+        # (B = nu for the n = 0 base term) contributes
+        #     e^(-alpha tau - B t) (e^(-(alpha-B) t) - 1)/(alpha - B) + (1 - e^(-B t))/B,
+        # which equals the original numerator / ((alpha - B) B) exactly.
+        # kappa / k = 1 / (rho c).
+        scale = pss / (rho * c * mat.length * a)
+        with np.errstate(over="ignore", invalid="ignore"):
+            modal = _relaxation_response(alpha, tau, beta2 + nu, t)
+            modal_sum = np.sum(2.0 * scale * modal * self.cos_basis, axis=0)
+            base = scale * _relaxation_response(alpha, tau, nu, self.t)
             pred = base + modal_sum
 
         return pred
@@ -486,25 +644,55 @@ def fit_transient_model(
     pguess: float,
     method: str,
     max_nfev: int | None,
+    hac_lag: int | None = None,
+    n_series: int = 6,
+    fit_input: bool = False,
 ):
+    """Fit h, k, Pss (and, with fit_input, the heater-input alpha and tau).
+
+    Returns (out, [h, k, Pss], rms, hw, hw_iid, lag, alpha, tau). The 95%
+    half-widths are for h, k, Pss only; with fit_input they come from the
+    full 5-parameter covariance, so they include the alpha/tau uncertainty.
+    The model's alpha and tau are left at the fitted values.
+    """
     x0 = np.array([h0, k0, pguess], dtype=float)
     x0 = np.where(np.isfinite(x0), x0, np.array([10.0, 10.0, 1.0]))
     x0 = np.maximum(x0, np.array([1.0e-9, 1.0e-9, 1.0e-12]))
 
-    def residual(v: np.ndarray) -> np.ndarray:
-        return model.residual(v, observed)
+    if fit_input:
+        # alpha is scaled by 1e-2 so all five parameters are O(1-100).
+        x0 = np.concatenate([x0, [max(model.alpha, 1.0e-4) * 100.0, model.tau]])
 
-    bounds = ([1.0e-12, 1.0e-12, 1.0e-12], [np.inf, np.inf, np.inf])
+        def residual(v: np.ndarray) -> np.ndarray:
+            model.alpha = float(v[3]) / 100.0
+            model.tau = float(v[4])
+            return model.residual(v[:3], observed)
+
+        bounds = ([1.0e-12, 1.0e-12, 1.0e-12, 1.0e-2, -1.0e3], [np.inf, np.inf, np.inf, 1.0e3, 1.0e3])
+    else:
+        def residual(v: np.ndarray) -> np.ndarray:
+            return model.residual(v, observed)
+
+        bounds = ([1.0e-12, 1.0e-12, 1.0e-12], [np.inf, np.inf, np.inf])
+
     out = fit_least_squares(residual, x0, method=method, bounds=bounds, max_nfev=max_nfev)
-    rms, hw = rms_and_covariance(out.fun, out.jac, 3)
-    return out, out.x.copy(), rms, hw
+    if fit_input:
+        model.alpha = float(out.x[3]) / 100.0
+        model.tau = float(out.x[4])
+    n_params = out.x.size
+    rms, hw_iid = rms_and_covariance(out.fun, out.jac, n_params)
+    # Residuals are stacked as n_series thermocouple blocks of equal length.
+    hw, lag = hac_half_widths(out.fun, out.jac, n_series=n_series, lag=hac_lag)
+    return out, out.x[:3].copy(), rms, hw[:3], hw_iid[:3], lag, model.alpha, model.tau
 
 
 def select_files(material: MaterialCase, test: str, explicit_files: Sequence[str] | None):
     if explicit_files:
         # Accept names with or without .csv.
-        files = tuple(Path(f).stem for f in explicit_files)
-        v_guess = (5.0,) * len(files)
+        # Keep the names as given so real paths and extensions survive;
+        # build_run_tasks resolves each one to the actual file.
+        files = tuple(explicit_files)
+        v_guess = (6.0,) * len(files)
         ymax = (120.0,) * len(files)
         tinf = material.temp_tinf if test == "temp" else material.wind_tinf
         return files, v_guess, ymax, tinf
@@ -512,6 +700,33 @@ def select_files(material: MaterialCase, test: str, explicit_files: Sequence[str
     if test == "temp":
         return material.temp_files, material.temp_v_guess, material.temp_ymax, material.temp_tinf
     return material.wind_files, material.wind_v_guess, material.wind_ymax, material.wind_tinf
+
+
+def is_csv_path(path: Path) -> bool:
+    """True for regular files with a .csv extension in any letter case (.csv, .CSV, .Csv)."""
+    return path.suffix.lower() == ".csv" and path.is_file()
+
+
+def resolve_csv_path(name: str, data_dir: Path) -> Path | None:
+    """Find the real CSV file for a --files / expected-list entry.
+
+    Accepts a basename with or without extension ("65al2", "65al2.CSV") or a
+    path. A path that exists is used as given. Otherwise the stem is matched
+    against DATA_DIR case-insensitively on the extension, so "65al2" finds
+    "65al2.CSV". Returns None when nothing matches.
+    """
+    given = Path(name)
+    if given.suffix.lower() == ".csv" and given.is_file():
+        return given
+    candidate = data_dir / given.name
+    if is_csv_path(candidate):
+        return candidate
+    stem = given.stem if given.suffix.lower() == ".csv" else given.name
+    if data_dir.is_dir():
+        matches = sorted(p for p in data_dir.iterdir() if p.stem == stem and is_csv_path(p))
+        if matches:
+            return matches[0]
+    return None
 
 
 def infer_material_key_from_filename(stem: str) -> str | None:
@@ -530,12 +745,12 @@ def infer_material_key_from_filename(stem: str) -> str | None:
 def default_ymax_for_file(stem: str, test: str, material: MaterialCase) -> float:
     lower = stem.lower()
     if test == "temp":
-        if lower.startswith("50"):
-            return 60.0
-        if lower.startswith("75"):
+        if lower.startswith("65"):
             return 90.0
-        if lower.startswith("100"):
-            return 120.0
+        if lower.startswith("75"):
+            return 100.0
+        if lower.startswith("85"):
+            return 110.0
     if test == "wind":
         return 90.0
     return 120.0
@@ -565,7 +780,8 @@ def build_run_tasks(args: argparse.Namespace, data_dir: Path, plots_dir: Path) -
     discovery_mode = bool(args.discover) or (not args.expected_list and not args.files)
 
     if discovery_mode:
-        csv_paths = sorted(data_dir.glob("*.csv"))
+        # Match the extension case-insensitively so .CSV files are not skipped.
+        csv_paths = sorted(p for p in data_dir.iterdir() if is_csv_path(p))
         for path in csv_paths:
             stem = path.stem
             inferred_key = infer_material_key_from_filename(stem)
@@ -583,7 +799,8 @@ def build_run_tasks(args: argparse.Namespace, data_dir: Path, plots_dir: Path) -
                 material=mat,
                 test=args.test,
                 filename=stem,
-                v_guess=5.0,
+                in_path=path,
+                v_guess=6.0,
                 y_max=default_ymax_for_file(stem, args.test, mat),
                 tinf=tinf,
                 data_dir=data_dir,
@@ -591,6 +808,10 @@ def build_run_tasks(args: argparse.Namespace, data_dir: Path, plots_dir: Path) -
                 n_terms=args.N,
                 method=args.method,
                 max_nfev=args.max_nfev,
+                hac_lag=args.hac_lag,
+                excluded_tcs=tuple(args.excluded_tcs),
+                baseline_samples=args.baseline_samples,
+                fit_input=args.fit_input,
                 show=args.show,
                 dpi=args.dpi,
                 include_title=args.title,
@@ -603,8 +824,9 @@ def build_run_tasks(args: argparse.Namespace, data_dir: Path, plots_dir: Path) -
 
         for idx, filename in enumerate(files):
             stem = Path(filename).stem
-            in_path = data_dir / f"{stem}.csv"
-            if not in_path.exists():
+            in_path = resolve_csv_path(filename, data_dir)
+            if in_path is None:
+                in_path = data_dir / f"{stem}.csv"
                 missing.append(in_path)
                 if args.strict:
                     raise FileNotFoundError(f"[missing] {in_path}")
@@ -617,6 +839,7 @@ def build_run_tasks(args: argparse.Namespace, data_dir: Path, plots_dir: Path) -
                 material=mat,
                 test=args.test,
                 filename=stem,
+                in_path=in_path,
                 v_guess=v_guesses[min(idx, len(v_guesses) - 1)],
                 y_max=y_maxes[min(idx, len(y_maxes) - 1)],
                 tinf=tinf,
@@ -625,6 +848,10 @@ def build_run_tasks(args: argparse.Namespace, data_dir: Path, plots_dir: Path) -
                 n_terms=args.N,
                 method=args.method,
                 max_nfev=args.max_nfev,
+                hac_lag=args.hac_lag,
+                excluded_tcs=tuple(args.excluded_tcs),
+                baseline_samples=args.baseline_samples,
+                fit_input=args.fit_input,
                 show=args.show,
                 dpi=args.dpi,
                 include_title=args.title,
@@ -650,13 +877,13 @@ def run_tasks(tasks: list[dict[str, object]], *, jobs: int, strict: bool) -> lis
         for task in tasks:
             idx = int(task["task_index"])
             mat = task["material"]
-            print(f"\nProcessing {mat.label} / {task['test']} / {task['filename']}.csv")
+            print(f"\nProcessing {mat.label} / {task['test']} / {task['in_path'].name}")
             try:
                 row = _run_one_file_from_task(task)
             except Exception as exc:
                 if strict:
                     raise
-                print(f"  [failed] {task['filename']}.csv: {exc}")
+                print(f"  [failed] {task['in_path'].name}: {exc}")
                 row = {
                     "version": VERSION,
                     "run_timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -667,8 +894,8 @@ def run_tasks(tasks: list[dict[str, object]], *, jobs: int, strict: bool) -> lis
                 }
             rows_by_index[idx] = row
             if not row.get("error_message"):
-                print("  h={h:.6g}, k={k:.6g}, Pss={Pss:.6g}, transient RMS={rms:.6g}".format(
-                    h=row["h"], k=row["k"], Pss=row["Pss"], rms=row["transient_rms"]
+                print("  h={h:.6g}, k={k:.6g}, Pss={Pss:.6g}, RMSE={rms:.4g} C".format(
+                    h=row["h"], k=row["k"], Pss=row["Pss"], rms=row["transient_rmse"]
                 ))
         return [rows_by_index[i] for i in sorted(rows_by_index)]
 
@@ -684,7 +911,7 @@ def run_tasks(tasks: list[dict[str, object]], *, jobs: int, strict: bool) -> lis
             except Exception as exc:
                 if strict:
                     raise
-                print(f"  [failed] {mat.label} / {task['filename']}.csv: {exc}")
+                print(f"  [failed] {mat.label} / {task['in_path'].name}: {exc}")
                 row = {
                     "version": VERSION,
                     "run_timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -695,8 +922,8 @@ def run_tasks(tasks: list[dict[str, object]], *, jobs: int, strict: bool) -> lis
                 }
             rows_by_index[idx] = row
             if not row.get("error_message"):
-                print("  [done] {label} / {file}.csv: h={h:.6g}, k={k:.6g}, Pss={Pss:.6g}, RMS={rms:.6g}".format(
-                    label=mat.label, file=task["filename"], h=row["h"], k=row["k"], Pss=row["Pss"], rms=row["transient_rms"]
+                print("  [done] {label} / {file}: h={h:.6g}, k={k:.6g}, Pss={Pss:.6g}, RMSE={rms:.4g} C".format(
+                    label=mat.label, file=task["in_path"].name, h=row["h"], k=row["k"], Pss=row["Pss"], rms=row["transient_rmse"]
                 ))
 
     return [rows_by_index[i] for i in sorted(rows_by_index)]
@@ -720,6 +947,7 @@ def plot_fit(
     title: str | None,
     show: bool,
     dpi: int,
+    excluded: Sequence[int] = (),
 ) -> None:
     try:
         plt.rcParams.update({"font.family": "serif", "font.serif": ["Times New Roman", "Times", "DejaVu Serif"]})
@@ -733,14 +961,17 @@ def plot_fit(
         local_model = TransientModel(material, model.n_terms, model.alpha, model.tau, t, xrow)
         pred = local_model.predict(params)
 
+        is_excluded = i in excluded
         label_data = "Experimental data" if i == 0 else None
         label_model = "Model" if i == 0 else None
-        ax.plot(t, tc[i] + tinf, "k.", markersize=3, label=label_data)
-        ax.plot(t, pred + tinf, "-r", linewidth=2, label=label_model)
+        ax.plot(t, tc[i] + tinf, ".", color="0.65" if is_excluded else "k", markersize=3,
+                label="Excluded TC (not fitted)" if is_excluded and i == min(excluded) else label_data)
+        ax.plot(t, pred + tinf, "--" if is_excluded else "-", color="r", linewidth=1.5 if is_excluded else 2, label=label_model)
 
         label_x = min(float(ptime), float(np.nanmax(t)))
         y_last = float(tc[i, -1] + tinf - 4.0)
-        ax.text(label_x, y_last, f"TC {i + 1}", va="bottom", ha="right", fontsize=11)
+        tc_label = f"TC {i + 1} (excluded)" if is_excluded else f"TC {i + 1}"
+        ax.text(label_x, y_last, tc_label, va="bottom", ha="right", fontsize=11)
 
     ax.set_xlim(0.0, ptime)
     ax.set_ylim(20.0, y_max)
@@ -797,6 +1028,7 @@ def run_one_file(
     material: MaterialCase,
     test: str,
     filename: str,
+    in_path: Path,
     v_guess: float,
     y_max: float,
     tinf: float,
@@ -808,28 +1040,46 @@ def run_one_file(
     show: bool,
     dpi: int,
     include_title: bool,
+    hac_lag: int | None = None,
+    excluded_tcs: Sequence[int] = (),
+    baseline_samples: int = 3,
+    fit_input: bool = True,
 ) -> dict[str, object]:
-    in_path = data_dir / f"{filename}.csv"
     loaded = load_six_tc_csv(in_path)
     t = loaded.t
-    tc = loaded.tc
+    tc = loaded.tc.copy()
     duty_cycle = loaded.duty_cycle
-    x_tc_matrix = make_x_tc_matrix(material.x_tc, t.size)
 
-    # Flatten in the same TC-block order as the original script:
-    # all TC1 times, then all TC2 times, ..., TC6.
-    t_stacked = np.tile(t, 6)
+    # Thermocouples used in the fits (0-based), in TC order.
+    excluded = sorted({int(i) - 1 for i in excluded_tcs})
+    used = [i for i in range(6) if i not in excluded]
+    if len(used) < 3:
+        raise ValueError("at least three thermocouples must remain after --ex-TC/--exclude-tc")
+
+    # Pre-heat baseline: subtract each TC's mean over the first samples so every
+    # channel starts at zero rise, as the model assumes.
+    n_base = int(max(0, min(baseline_samples, t.size)))
+    baseline = tc[:, :n_base].mean(axis=1) if n_base > 0 else np.zeros(6)
+    tc -= baseline[:, None]
+
+    x_used = np.asarray(material.x_tc, dtype=float)[used]
+    tc_used = tc[used]
+    x_tc_matrix = make_x_tc_matrix(x_used, t.size)
+
+    # Flatten in TC-block order: all times of the first used TC, then the next, ...
+    t_stacked = np.tile(t, len(used))
     x_stacked = x_tc_matrix.reshape(-1)
-    temp_stacked = tc.reshape(-1)
+    temp_stacked = tc_used.reshape(-1)
 
+    # Boundary gradient from the first three fitted TCs (TC1, TC2, TC3 by default).
     boundary_out, boundary_vals, boundary_rms, boundary_hw, _boundary_gradient = fit_boundary_model(
-        t, tc, material.x_tc, method, max_nfev
+        t, tc, material.x_tc, method, max_nfev, tc_index=used[:3]
     )
     alpha = float(boundary_vals[1])
     tau = float(boundary_vals[2])
 
     steady_out, steady_vals, steady_rms, steady_hw = fit_steady_state_model(
-        tc, x_tc_matrix, material, method, max_nfev
+        tc_used, x_tc_matrix, material, method, max_nfev
     )
 
     h0 = natural_convection_h_guess(v_guess, material.diameter)
@@ -838,9 +1088,22 @@ def run_one_file(
     pguess = float(steady_vals[0]) * k0 * (math.pi * material.diameter**2 / 4.0)
 
     transient_model = TransientModel(material, n_terms, alpha, tau, t_stacked, x_stacked)
-    transient_out, transient_vals, transient_rms, transient_hw = fit_transient_model(
-        transient_model, temp_stacked, h0, k0, pguess, method, max_nfev
+    (transient_out, transient_vals, transient_rms, transient_hw, transient_hw_iid, transient_lag,
+     alpha, tau) = fit_transient_model(
+        transient_model, temp_stacked, h0, k0, pguess, method, max_nfev, hac_lag,
+        n_series=len(used), fit_input=fit_input,
     )
+
+    # RMSE (deg C). transient_rmse is over the fitted TCs; rmse_TC# is given for
+    # all six, using the fitted model at each TC position (for an excluded TC it
+    # is a prediction error, not a fit residual).
+    fitted_resid = np.asarray(transient_out.fun, dtype=float)
+    transient_rmse = float(np.sqrt(np.mean(fitted_resid**2)))
+    all_model = TransientModel(
+        material, n_terms, alpha, tau, np.tile(t, 6), make_x_tc_matrix(material.x_tc, t.size).reshape(-1)
+    )
+    tc_resid = (all_model.predict(transient_vals) - tc.reshape(-1)).reshape(6, -1)
+    rmse_tc = np.sqrt(np.mean(tc_resid**2, axis=1))
 
     plot_path = plots_dir / f"{filename}_fit.pdf"
     title = f"{material.label} {filename}: h={transient_vals[0]:.4g}, k={transient_vals[1]:.4g} W/(m K)" if include_title else None
@@ -857,6 +1120,7 @@ def run_one_file(
         title,
         show,
         dpi,
+        excluded=excluded,
     )
 
     return {
@@ -873,6 +1137,11 @@ def run_one_file(
         "success_boundary": bool(boundary_out.success),
         "success_steady": bool(steady_out.success),
         "success_transient": bool(transient_out.success),
+        "excluded_TCs": " ".join(f"TC{i + 1}" for i in excluded),
+        "fitted_TCs": " ".join(f"TC{i + 1}" for i in used),
+        "baseline_samples": n_base,
+        **{f"baseline_TC{i + 1}": float(baseline[i]) for i in range(6)},
+        "fit_input": bool(fit_input),
         "boundary_temp_grad": boundary_vals[0],
         "boundary_alpha": boundary_vals[1],
         "boundary_tau": boundary_vals[2],
@@ -891,10 +1160,18 @@ def run_one_file(
         "h": transient_vals[0],
         "k": transient_vals[1],
         "Pss": transient_vals[2],
+        "transient_alpha": float(alpha),
+        "transient_tau": float(tau),
         "transient_rms": transient_rms,
+        "transient_rmse": transient_rmse,
+        **{f"rmse_TC{i + 1}": float(rmse_tc[i]) for i in range(6)},
         "h_95": transient_hw[0],
         "k_95": transient_hw[1],
         "Pss_95": transient_hw[2],
+        "h_95_iid": transient_hw_iid[0],
+        "k_95_iid": transient_hw_iid[1],
+        "Pss_95_iid": transient_hw_iid[2],
+        "transient_hac_lag": int(transient_lag),
         "duty_cycle_initial": float(duty_cycle[0]),
         "duty_cycle_final": float(duty_cycle[-1]),
         "duty_cycle_mean": float(np.mean(duty_cycle)),
@@ -935,12 +1212,26 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--N", type=int, default=100, help="number of Fourier terms")
     parser.add_argument("--method", choices=("trf", "lm"), default="trf", help="least_squares method")
     parser.add_argument("--max-nfev", type=int, default=None, help="maximum least-squares function evaluations")
+    parser.add_argument("--hac-lag", type=int, default=None, help="Newey-West lag (in samples) for the transient h/k/Pss confidence intervals; default picks it from where the residual autocorrelation drops below 1/e")
+    parser.add_argument("--baseline-samples", type=int, default=3, help="subtract each TC's mean over this many initial (pre-heat) samples before fitting; 0 turns it off (default 3 = 0-0.4 s at 5 Hz)")
+    parser.add_argument("--fit-input", action=argparse.BooleanOptionalAction, default=True, help="refit the heater-input alpha and tau together with h, k, Pss in the transient fit (default); --no-fit-input keeps them fixed at the boundary-gradient values as in v2.5.0")
+    parser.add_argument("--exclude-tc", type=int, nargs="+", default=[], metavar="N", help="thermocouple number(s) 1-6 to leave out of all fits, e.g. --exclude-tc 2 5")
+    for i in range(1, 7):
+        parser.add_argument(f"--ex-TC{i}", dest=f"ex_tc{i}", action="store_true", help=f"leave TC{i} out of all fits (same as --exclude-tc {i})")
     parser.add_argument("--strict", action="store_true", help="fail if any selected CSV file is missing")
     parser.add_argument("--show", action="store_true", help="show plots interactively")
     parser.add_argument("--dpi", type=int, default=150, help="plot DPI")
     parser.add_argument("--title", action="store_true", help="include fitted parameter summary in plot title")
     parser.add_argument("--jobs", type=int, default=0, help="parallel worker processes; 0 means all available CPU cores, 1 means serial")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    excluded = set(args.exclude_tc) | {i for i in range(1, 7) if getattr(args, f"ex_tc{i}")}
+    bad = sorted(i for i in excluded if i < 1 or i > 6)
+    if bad:
+        parser.error(f"thermocouple numbers must be 1-6, got {bad}")
+    if len(excluded) > 3:
+        parser.error("at least three thermocouples must remain; exclude at most three")
+    args.excluded_tcs = sorted(excluded)
+    return args
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -974,6 +1265,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"Plots directory:  {plots_dir}")
     print(f"Selected files:   {len(tasks)} CSV file(s) ({selection_mode})")
     print(f"Worker processes: {jobs}")
+    print(f"Excluded TCs:     {', '.join(f'TC{i}' for i in args.excluded_tcs) or 'none'}")
+    print(f"Pre-heat baseline: {'first ' + str(args.baseline_samples) + ' samples subtracted' if args.baseline_samples > 0 else 'off'}")
+    print(f"Heater alpha/tau: {'refit in transient fit' if args.fit_input else 'fixed from boundary gradient'}")
     if requested_jobs > jobs and len(tasks) > 0:
         print(f"Worker cap:       requested {requested_jobs}, capped at {jobs} because only {len(tasks)} file(s) are selected")
 
